@@ -6,6 +6,7 @@ const { MongoClient, ObjectId } = require("mongodb");
 const cloudinary = require("cloudinary").v2;
 const multer = require("multer");
 const Stripe = require("stripe");
+const fetch = require("node-fetch");
 const app = express();
 
 // Debug Stripe keys (truncated for security)
@@ -844,6 +845,396 @@ app.get("/api/travel-bookings", async (req, res) => {
   } catch (error) {
     console.error("❌ Error fetching travel bookings:", error);
     res.status(500).json({ error: "Failed to fetch travel bookings" });
+  }
+});
+
+// ===== AMADEUS API ENDPOINTS =====
+
+// Amadeus configuration
+const AMADEUS_CONFIG = {
+  BASE_URL: process.env.VITE_BASE_URL || "test.api.amadeus.com",
+  CLIENT_ID: process.env.VITE_AMADEUS_CLIENT_ID,
+  CLIENT_SECRET: process.env.VITE_AMADEUS_CLIENT_SECRET,
+  token: null,
+  tokenExpiry: null,
+};
+
+console.log("🔑 Amadeus Config:", {
+  BASE_URL: AMADEUS_CONFIG.BASE_URL,
+  CLIENT_ID: AMADEUS_CONFIG.CLIENT_ID
+    ? `${AMADEUS_CONFIG.CLIENT_ID.substring(0, 4)}...`
+    : "NOT SET",
+  CLIENT_SECRET: AMADEUS_CONFIG.CLIENT_SECRET ? "***" : "NOT SET",
+});
+
+/**
+ * Get Amadeus API token with caching
+ */
+async function getAmadeusToken() {
+  // Check if we have a valid cached token
+  if (AMADEUS_CONFIG.token && AMADEUS_CONFIG.tokenExpiry > Date.now()) {
+    return AMADEUS_CONFIG.token;
+  }
+
+  try {
+    if (!AMADEUS_CONFIG.CLIENT_ID || !AMADEUS_CONFIG.CLIENT_SECRET) {
+      throw new Error("Missing Amadeus API credentials");
+    }
+
+    const params = new URLSearchParams();
+    params.append("grant_type", "client_credentials");
+    params.append("client_id", AMADEUS_CONFIG.CLIENT_ID);
+    params.append("client_secret", AMADEUS_CONFIG.CLIENT_SECRET);
+
+    const response = await fetch(
+      `https://${AMADEUS_CONFIG.BASE_URL}/v1/security/oauth2/token`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: params,
+      }
+    );
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      throw new Error(
+        `Token request failed: ${response.status} - ${errorText}`
+      );
+    }
+
+    const data = await response.json();
+
+    // Cache the token (with 5 minute buffer before expiry)
+    AMADEUS_CONFIG.token = data.access_token;
+    AMADEUS_CONFIG.tokenExpiry = Date.now() + (data.expires_in - 300) * 1000;
+
+    console.log("✅ Amadeus token obtained successfully");
+    return data.access_token;
+  } catch (error) {
+    console.error("❌ Error getting Amadeus token:", error.message);
+    throw error;
+  }
+}
+
+// Flight search endpoint
+app.get("/api/amadeus/flights", async (req, res) => {
+  try {
+    const {
+      origin,
+      destination,
+      departureDate,
+      adults = 1,
+      max = 20,
+    } = req.query;
+
+    if (!origin || !destination || !departureDate) {
+      return res.status(400).json({
+        error:
+          "Missing required parameters: origin, destination, departureDate",
+      });
+    }
+
+    const token = await getAmadeusToken();
+
+    const url = `https://${AMADEUS_CONFIG.BASE_URL}/v2/shopping/flight-offers?originLocationCode=${origin}&destinationLocationCode=${destination}&departureDate=${departureDate}&adults=${adults}&nonStop=false&max=${max}`;
+
+    const response = await fetch(url, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      console.error("Amadeus API error:", errorText);
+      return res.status(response.status).json({
+        error: "Failed to fetch flights from Amadeus",
+        details: errorText,
+      });
+    }
+
+    const data = await response.json();
+    res.json(data);
+  } catch (error) {
+    console.error("❌ Error fetching flights:", error);
+    res.status(500).json({
+      error: "Failed to fetch flights",
+      message: error.message,
+    });
+  }
+});
+
+// Hotel search endpoint
+app.get("/api/amadeus/hotels", async (req, res) => {
+  try {
+    const {
+      cityCode,
+      checkInDate,
+      checkOutDate,
+      adults = 1,
+      radius = 20,
+      radiusUnit = "KM",
+    } = req.query;
+
+    if (!cityCode || !checkInDate || !checkOutDate) {
+      return res.status(400).json({
+        error:
+          "Missing required parameters: cityCode, checkInDate, checkOutDate",
+      });
+    }
+
+    const token = await getAmadeusToken();
+
+    // First, get hotel IDs by city
+    const hotelListUrl = `https://${AMADEUS_CONFIG.BASE_URL}/v1/reference-data/locations/hotels/by-city?cityCode=${cityCode}&radius=${radius}&radiusUnit=${radiusUnit}`;
+
+    const hotelListResponse = await fetch(hotelListUrl, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+
+    if (!hotelListResponse.ok) {
+      const errorText = await hotelListResponse.text();
+      console.error("Amadeus hotel list error:", errorText);
+      return res.status(hotelListResponse.status).json({
+        error: "Failed to fetch hotel list",
+        details: errorText,
+      });
+    }
+
+    const hotelListData = await hotelListResponse.json();
+
+    // Extract hotel IDs (limit to first 20)
+    const hotelIds = hotelListData.data
+      .slice(0, 20)
+      .map((hotel) => hotel.hotelId)
+      .join(",");
+
+    if (!hotelIds) {
+      return res.json({ data: [] });
+    }
+
+    // Get hotel offers
+    const offersUrl = `https://${AMADEUS_CONFIG.BASE_URL}/v3/shopping/hotel-offers?hotelIds=${hotelIds}&checkInDate=${checkInDate}&checkOutDate=${checkOutDate}&adults=${adults}`;
+
+    const offersResponse = await fetch(offersUrl, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+
+    if (!offersResponse.ok) {
+      const errorText = await offersResponse.text();
+      console.error("Amadeus hotel offers error:", errorText);
+      return res.status(offersResponse.status).json({
+        error: "Failed to fetch hotel offers",
+        details: errorText,
+      });
+    }
+
+    const offersData = await offersResponse.json();
+    res.json(offersData);
+  } catch (error) {
+    console.error("❌ Error fetching hotels:", error);
+    res.status(500).json({
+      error: "Failed to fetch hotels",
+      message: error.message,
+    });
+  }
+});
+
+// Train search endpoint (using Rail API)
+app.get("/api/amadeus/trains", async (req, res) => {
+  try {
+    const { origin, destination, departureDate, adults = 1 } = req.query;
+
+    if (!origin || !destination || !departureDate) {
+      return res.status(400).json({
+        error:
+          "Missing required parameters: origin, destination, departureDate",
+      });
+    }
+
+    // Amadeus has limited train data - Return enhanced mock data with realistic details
+    const trainProviders = [
+      { name: "Amtrak", code: "AMT", type: "High-Speed" },
+      { name: "Eurostar", code: "EST", type: "High-Speed" },
+      { name: "SNCF", code: "SNCF", type: "Regional" },
+      { name: "Deutsche Bahn", code: "DB", type: "ICE" },
+      { name: "Renfe", code: "RNF", type: "AVE" },
+    ];
+
+    const mockTrainData = [];
+    const baseDate = new Date(departureDate);
+
+    for (let i = 0; i < 5; i++) {
+      const provider = trainProviders[i % trainProviders.length];
+      const departureHour = 7 + i * 2;
+      const duration = 120 + Math.floor(Math.random() * 180); // 2-5 hours
+
+      const departure = new Date(baseDate);
+      departure.setHours(departureHour, 0, 0, 0);
+
+      const arrival = new Date(departure.getTime() + duration * 60000);
+
+      mockTrainData.push({
+        id: `TRAIN_${i + 1}`,
+        provider: provider.name,
+        trainNumber: `${provider.code}${100 + i}`,
+        trainType: provider.type,
+        origin: origin,
+        destination: destination,
+        departureTime: departure.toISOString(),
+        arrivalTime: arrival.toISOString(),
+        duration: duration,
+        price: {
+          total: (50 + Math.random() * 100).toFixed(2),
+          currency: "USD",
+        },
+        class: ["Economy", "Business", "First Class"],
+        amenities: ["WiFi", "Power Outlets", "Dining Car", "Quiet Zones"],
+        stops: Math.floor(Math.random() * 3),
+        availability: Math.floor(Math.random() * 50) + 10,
+      });
+    }
+
+    res.json({
+      data: mockTrainData,
+      meta: {
+        count: mockTrainData.length,
+        message:
+          "Train search using enhanced mock data. Amadeus rail API requires special access.",
+      },
+    });
+  } catch (error) {
+    console.error("❌ Error fetching trains:", error);
+    res.status(500).json({
+      error: "Failed to fetch trains",
+      message: error.message,
+    });
+  }
+});
+
+// Bus/Ground transport search endpoint
+app.get("/api/amadeus/buses", async (req, res) => {
+  try {
+    const { origin, destination, departureDate, adults = 1 } = req.query;
+
+    if (!origin || !destination || !departureDate) {
+      return res.status(400).json({
+        error:
+          "Missing required parameters: origin, destination, departureDate",
+      });
+    }
+
+    // Amadeus doesn't have a dedicated bus API - Return enhanced mock data
+    const busProviders = [
+      { name: "Greyhound", code: "GH", type: "Express" },
+      { name: "Megabus", code: "MB", type: "Budget" },
+      { name: "FlixBus", code: "FB", type: "Economy" },
+      { name: "BoltBus", code: "BB", type: "Premium" },
+      { name: "RedCoach", code: "RC", type: "Luxury" },
+    ];
+
+    const mockBusData = [];
+    const baseDate = new Date(departureDate);
+
+    for (let i = 0; i < 6; i++) {
+      const provider = busProviders[i % busProviders.length];
+      const departureHour = 6 + i * 2;
+      const duration = 180 + Math.floor(Math.random() * 240); // 3-7 hours
+
+      const departure = new Date(baseDate);
+      departure.setHours(departureHour, 30, 0, 0);
+
+      const arrival = new Date(departure.getTime() + duration * 60000);
+
+      mockBusData.push({
+        id: `BUS_${i + 1}`,
+        provider: provider.name,
+        busNumber: `${provider.code}${200 + i}`,
+        busType: provider.type,
+        origin: origin,
+        destination: destination,
+        departureTime: departure.toISOString(),
+        arrivalTime: arrival.toISOString(),
+        duration: duration,
+        price: {
+          total: (20 + Math.random() * 60).toFixed(2),
+          currency: "USD",
+        },
+        amenities: ["WiFi", "Power Outlets", "Restroom", "Reclining Seats"],
+        stops: Math.floor(Math.random() * 4),
+        availability: Math.floor(Math.random() * 40) + 5,
+      });
+    }
+
+    res.json({
+      data: mockBusData,
+      meta: {
+        count: mockBusData.length,
+        message:
+          "Bus search using enhanced mock data. Amadeus doesn't provide bus data.",
+      },
+    });
+  } catch (error) {
+    console.error("❌ Error fetching buses:", error);
+    res.status(500).json({
+      error: "Failed to fetch buses",
+      message: error.message,
+    });
+  }
+});
+
+// City/Airport code search endpoint
+app.get("/api/amadeus/locations", async (req, res) => {
+  try {
+    const { keyword, subType = "CITY,AIRPORT" } = req.query;
+
+    if (!keyword) {
+      return res.status(400).json({
+        error: "Missing required parameter: keyword",
+      });
+    }
+
+    const token = await getAmadeusToken();
+
+    const url = `https://${
+      AMADEUS_CONFIG.BASE_URL
+    }/v1/reference-data/locations?subType=${subType}&keyword=${encodeURIComponent(
+      keyword
+    )}&page[limit]=10`;
+
+    const response = await fetch(url, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      console.error("Amadeus locations error:", errorText);
+      return res.status(response.status).json({
+        error: "Failed to fetch locations",
+        details: errorText,
+      });
+    }
+
+    const data = await response.json();
+    res.json(data);
+  } catch (error) {
+    console.error("❌ Error fetching locations:", error);
+    res.status(500).json({
+      error: "Failed to fetch locations",
+      message: error.message,
+    });
   }
 });
 
