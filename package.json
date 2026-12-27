@@ -102,5 +102,19 @@
   "bugs": {
     "url": "https://github.com/KhareV/Voyageur-Your-One-Stop-Travel-Planner/issues"
   },
-  "homepage": "https://github.com/KhareV/Voyageur-Your-One-Stop-Travel-Planner#readme"
+  "homepage": "https://github.com/KhareV/Voyageur-Your-One-Stop-Travel-Planner#readme",
+  "resolutions": {
+    "**/@tinyhttp/res/@tinyhttp/send": "2.2.14",
+    "**/mongoose/mongodb": "6.22.0",
+    "**/react-router-dom/react-router": "7.18.8",
+    "**/ethers/ws": "8.23.4",
+    "**/@ethersproject/providers/ws": "8.23.4",
+    "**/body-parser/qs": "6.17.2",
+    "**/express/qs": "6.17.2",
+    "**/express/body-parser": "1.20.9",
+    "**/styled-components/postcss": "8.5.35",
+    "**/@clerk/shared/js-cookie": "3.0.8",
+    "**/express/path-to-regexp": "0.1.13",
+    "**/jsonpath/underscore": "1.13.9"
+  }
 }
