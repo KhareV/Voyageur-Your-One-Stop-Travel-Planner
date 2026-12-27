@@ -10,7 +10,7 @@ import "react-datepicker/dist/react-datepicker.css";
 import { useCities } from "../contexts/CitiesContext";
 import { useNavigate } from "react-router-dom";
 
-const UNSPLASH_ACCESS_KEY = "aTAcFeaZQulla9iP_No5pcso6pyKJ_hetobRW29EU6Q";
+const UNSPLASH_ACCESS_KEY = import.meta.env.VITE_UNSPLASH_ACCESS_KEY;
 
 function truncateText(text, wordLimit = 50, delimiter = "...") {
   if (!text) {

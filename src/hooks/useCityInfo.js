@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 
-const UNSPLASH_ACCESS_KEY = "aTAcFeaZQulla9iP_No5pcso6pyKJ_hetobRW29EU6Q";
+const UNSPLASH_ACCESS_KEY = import.meta.env.VITE_UNSPLASH_ACCESS_KEY;
 
 const useCityInfo = (city) => {
   const [info, setInfo] = useState({ image: "", description: "" });
